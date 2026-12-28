@@ -7,6 +7,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from typing import Any, Dict, Optional
 
 import requests
@@ -216,45 +217,70 @@ def classify_with_gemini(comment_text: str) -> Dict[str, Any]:
         f"Comment to classify (JSON string): {serialized_comment}"
     )
 
-    if GEMINI_API_KEY.startswith("AQ."):
-        url = "https://generativelanguage.googleapis.com/v1beta/interactions"
-        payload: Dict[str, Any] = {
-            "model": GEMINI_MODEL,
-            "input": prompt,
-        }
-    else:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{GEMINI_MODEL}:generateContent"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.1,
-            },
-        }
+    models_to_try = [GEMINI_MODEL]
+    if GEMINI_MODEL != "gemini-3.5-flash":
+        models_to_try.append("gemini-3.5-flash")
 
-    try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=25)
-        if not resp.ok:
-            key_hint = f"{GEMINI_API_KEY[:6]}..." if len(GEMINI_API_KEY) >= 6 else "short"
-            logger.error(
-                "[ERROR] Gemini API request failed: url=%s key=%s status=%s body=%s",
-                url,
-                key_hint,
-                resp.status_code,
-                resp.text[:500],
+    data = None
+    last_error = "Gemini API request failed"
+
+    for attempt, model_name in enumerate(models_to_try):
+        if GEMINI_API_KEY.startswith("AQ."):
+            url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+            payload: Dict[str, Any] = {
+                "model": model_name,
+                "input": prompt,
+            }
+        else:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent"
             )
-            return _safe_fallback(f"Gemini API error ({resp.status_code})")
-        data = resp.json()
-    except requests.RequestException as exc:
-        sanitized_err = str(exc).replace(GEMINI_API_KEY, "***")
-        logger.error("[ERROR] Gemini API request exception: %s", sanitized_err)
-        return _safe_fallback("Gemini API request failed")
-    except ValueError as exc:
-        logger.error("[ERROR] Gemini API returned invalid JSON: %s", exc)
-        return _safe_fallback("Gemini returned invalid JSON")
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.1,
+                },
+            }
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=25)
+            if resp.status_code in (429, 503) and attempt < len(models_to_try) - 1:
+                logger.warning(
+                    "[WARN] Gemini %s returned %s; retrying with fallback model...",
+                    model_name,
+                    resp.status_code,
+                )
+                time.sleep(1.5)
+                continue
+            if not resp.ok:
+                key_hint = f"{GEMINI_API_KEY[:6]}..." if len(GEMINI_API_KEY) >= 6 else "short"
+                logger.error(
+                    "[ERROR] Gemini API request failed: url=%s model=%s key=%s status=%s body=%s",
+                    url,
+                    model_name,
+                    key_hint,
+                    resp.status_code,
+                    resp.text[:500],
+                )
+                return _safe_fallback(f"Gemini API error ({resp.status_code})")
+            data = resp.json()
+            break
+        except requests.RequestException as exc:
+            sanitized_err = str(exc).replace(GEMINI_API_KEY, "***")
+            logger.error("[ERROR] Gemini API request exception (%s): %s", model_name, sanitized_err)
+            last_error = "Gemini API request failed"
+            if attempt < len(models_to_try) - 1:
+                time.sleep(1.5)
+                continue
+            return _safe_fallback(last_error)
+        except ValueError as exc:
+            logger.error("[ERROR] Gemini API returned invalid JSON: %s", exc)
+            return _safe_fallback("Gemini returned invalid JSON")
+
+    if data is None:
+        return _safe_fallback(last_error)
 
     try:
         raw_text = _extract_gemini_text(data)
