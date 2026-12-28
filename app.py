@@ -314,7 +314,8 @@ def _execute_ig_action(comment_id: str, action: str) -> None:
         return
 
     headers = {"Authorization": f"Bearer {IG_ACCESS_TOKEN}"}
-    base_url = f"https://graph.instagram.com/{IG_GRAPH_VERSION}/{comment_id}"
+    graph_host = "graph.facebook.com" if IG_ACCESS_TOKEN.startswith("EAA") else "graph.instagram.com"
+    base_url = f"https://{graph_host}/{IG_GRAPH_VERSION}/{comment_id}"
 
     try:
         if action == "delete":
